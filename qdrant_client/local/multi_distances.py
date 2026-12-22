@@ -1,3 +1,4 @@
+from itertools import permutations
 from typing import Any, TypeAlias
 
 import numpy as np
@@ -8,6 +9,9 @@ from qdrant_client.local.distances import (
     calculate_distance,
     scaled_fast_sigmoid,
     EPSILON,
+    NAIVE_FEEDBACK_CONFIDENCE_MARGIN,
+    FeedbackItem,
+    NaiveFeedbackCoefficients,
     fast_sigmoid,
 )
 
@@ -27,11 +31,11 @@ class MultiRecoQuery:
         negative = negative if negative is not None else []
 
         for vector in positive:
-            if np.isnan(vector).any():
-                raise ValueError("Positive vectors must not contain NaN")
+            if not np.isfinite(vector).all():
+                raise ValueError("Positive vectors must not contain NaN or infinite values")
         for vector in negative:
-            if np.isnan(vector).any():
-                raise ValueError("Negative vectors must not contain NaN")
+            if not np.isfinite(vector).all():
+                raise ValueError("Negative vectors must not contain NaN or infinite values")
 
         self.positive: list[types.NumpyArray] = [np.array(vector) for vector in positive]
         self.negative: list[types.NumpyArray] = [np.array(vector) for vector in negative]
@@ -42,10 +46,10 @@ class MultiContextPair:
         self.positive: types.NumpyArray = np.array(positive)
         self.negative: types.NumpyArray = np.array(negative)
 
-        if np.isnan(self.positive).any():
-            raise ValueError("Positive vector must not contain NaN")
-        if np.isnan(self.negative).any():
-            raise ValueError("Negative vector must not contain NaN")
+        if not np.isfinite(self.positive).all():
+            raise ValueError("Positive vector must not contain NaN or infinite values")
+        if not np.isfinite(self.negative).all():
+            raise ValueError("Negative vector must not contain NaN or infinite values")
 
 
 class MultiDiscoveryQuery:
@@ -53,8 +57,8 @@ class MultiDiscoveryQuery:
         self.target: types.NumpyArray = np.array(target)
         self.context = context
 
-        if np.isnan(self.target).any():
-            raise ValueError("Target vector must not contain NaN")
+        if not np.isfinite(self.target).all():
+            raise ValueError("Target vector must not contain NaN or infinite values")
 
 
 class MultiContextQuery:
@@ -62,7 +66,24 @@ class MultiContextQuery:
         self.context_pairs = context_pairs
 
 
-MultiQueryVector: TypeAlias = MultiDiscoveryQuery | MultiContextQuery | MultiRecoQuery
+class MultiNaiveFeedbackQuery:
+    def __init__(
+        self,
+        target: list[list[float]],
+        feedback: list[FeedbackItem],
+        coefficients: NaiveFeedbackCoefficients,
+    ):
+        self.target: types.NumpyArray = np.array(target)
+        self.feedback = feedback
+        self.coefficients = coefficients
+
+        if not np.isfinite(self.target).all():
+            raise ValueError("Target vector must not contain NaN or infinite values")
+
+
+MultiQueryVector: TypeAlias = (
+    MultiDiscoveryQuery | MultiContextQuery | MultiRecoQuery | MultiNaiveFeedbackQuery
+)
 
 
 def calculate_multi_distance(
@@ -70,8 +91,8 @@ def calculate_multi_distance(
     matrices: list[types.NumpyArray],
     distance_type: models.Distance,
 ) -> types.NumpyArray:
-    if np.isnan(query_matrix).any():
-        raise ValueError("Query matrix must not contain NaN")
+    if not np.isfinite(query_matrix).all():
+        raise ValueError("Query matrix must not contain NaN or infinite values")
     if len(query_matrix.shape) != 2:
         raise ValueError("Query must be a matrix")
 
@@ -95,8 +116,8 @@ def calculate_multi_distance_core(
     def manhattan(q: types.NumpyArray, m: types.NumpyArray, *_: Any) -> types.NumpyArray:
         return -np.abs(m - q, dtype=np.float32).sum(axis=-1, dtype=np.float32)
 
-    if np.isnan(query_matrix).any():
-        raise ValueError("Query vector must not contain NaN")
+    if not np.isfinite(query_matrix).all():
+        raise ValueError("Query vector must not contain NaN or infinite values")
     similarities: list[float] = []
 
     # Euclid and Manhattan are the only ones which are calculated differently during candidate selection
@@ -183,7 +204,8 @@ def calculate_multi_discovery_ranks(
             [
                 1 if is_bigger else 0 if is_equal else -1
                 for is_bigger, is_equal in zip(pos > neg, pos == neg)
-            ]
+            ],
+            dtype=np.int32,
         )
 
         overall_ranks += pair_ranks
@@ -222,3 +244,24 @@ def calculate_multi_context_scores(
         overall_scores += pair_scores
 
     return overall_scores
+
+
+def calculate_multi_naive_feedback_scores(
+    query: MultiNaiveFeedbackQuery,
+    matrices: list[types.NumpyArray],
+    distance_type: models.Distance,
+) -> types.NumpyArray:
+    coefficients = query.coefficients
+    scores = coefficients.a * calculate_multi_distance_core(query.target, matrices, distance_type)
+
+    for positive, negative in permutations(query.feedback, 2):
+        confidence = positive.score - negative.score
+        if confidence <= NAIVE_FEEDBACK_CONFIDENCE_MARGIN:
+            continue
+
+        partial_computation = (confidence**coefficients.b) * coefficients.c
+        sim_pos = calculate_multi_distance_core(positive.vector, matrices, distance_type)
+        sim_neg = calculate_multi_distance_core(negative.vector, matrices, distance_type)
+        scores += partial_computation * (sim_pos - sim_neg)
+
+    return scores

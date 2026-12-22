@@ -13,7 +13,7 @@ from qdrant_client.local.multi_distances import (
     MultiRecoQuery,
     calculate_multi_distance,
 )
-from qdrant_client.local.sparse_distances import calculate_distance_sparse
+from qdrant_client.local.sparse_distances import calculate_distance_sparse, sparse_avg
 
 
 def test_distances() -> None:
@@ -65,6 +65,17 @@ def test_distances() -> None:
     assert calculate_multi_distance(multivector_query, docs, models.Distance.DOT)[0] == 40.0
 
 
+def test_sparse_average_keeps_cancelled_entries_and_counts_empty_examples() -> None:
+    examples = [
+        models.SparseVector(indices=[3, 9], values=[2.0, 3.0]),
+        models.SparseVector(indices=[1, 3], values=[-6.0, -2.0]),
+        models.SparseVector(indices=[], values=[]),
+    ]
+    # A shared index with a zero score is distinct from no overlap in sparse search.
+    assert sparse_avg(examples) == models.SparseVector(indices=[1, 3, 9], values=[-2.0, 0.0, 1.0])
+    assert sparse_avg([]) == models.SparseVector(indices=[], values=[])
+
+
 def test_cosine_does_not_mutate_query() -> None:
     # cosine_similarity used to normalize its `query` argument in place,
     # corrupting caller-owned arrays. `vectors` is intentionally still
@@ -103,8 +114,9 @@ def test_cosine_accepts_integer_dtype_query() -> None:
     assert np.allclose(result, [1.0, 0.6], atol=0.0001)
 
 
-def test_nan_rejected() -> None:
-    nan_vector = [1.0, float("nan"), 3.0]
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_rejected(bad_value: float) -> None:
+    nan_vector = [1.0, bad_value, 3.0]
     vectors = np.array([[1.0, 2.0, 3.0]])
 
     with pytest.raises(ValueError, match="Query vector must not contain NaN"):
